@@ -1,0 +1,94 @@
+#!/bin/bash
+### ==== bin/autonomo-file-copy ====
+#####################################################################
+#   The Autono Agentic AI Programmer                                #
+#   https://www.autonomo.codes/                                     #
+#   License: PROPRIETARY                                            #
+#                                                                   #
+#   Copyright © 2025 PHP Experts, Inc. <sales@phpexperts.pro>       #
+#       Author: Theodore R. Smith <theodore@phpexperts.pro>         #
+#      PGP Sig: 4BF826131C3487ACD28F2AD8EB24A91DD6125690            #
+#####################################################################
+
+#!/bin/bash
+set -euo pipefail
+
+# --- Clipboard Command Detection ---
+# This section determines the correct command to pipe output to for clipboard access.
+COPY_CMD=""
+case "$(uname -s)" in
+  Linux)
+    if grep -qiE "Microsoft|WSL" /proc/version &> /dev/null && command -v clip.exe &> /dev/null; then
+      COPY_CMD="clip.exe"
+    elif [[ "${XDG_SESSION_TYPE:-}" == "wayland" ]] && command -v wl-copy &> /dev/null; then
+      COPY_CMD="wl-copy"
+    elif command -v xclip &> /dev/null; then
+      COPY_CMD="xclip -selection clipboard"
+    fi
+    ;;
+  Darwin) # macOS
+    if command -v pbcopy &> /dev/null; then
+      COPY_CMD="pbcopy"
+    fi
+    ;;
+  CYGWIN*|MINGW*|MSYS*) # Windows (Git Bash, etc.)
+    if command -v clip.exe &> /dev/null; then
+      COPY_CMD="clip.exe"
+    fi
+    ;;
+esac
+
+# --- Docker Command Execution ---
+# For interactivity, we need a TTY. Let's ensure TTY_OPTS is set.
+# The '-t' is crucial for the interactive prompt to work correctly.
+export TTY_OPTS="${TTY_OPTS:--t}"
+
+DOCKER_CMD=(
+  docker run -i
+  -u="$UID"
+  -v "$HOME:$HOME"
+  -v "$PWD:$PWD"
+  -w "$PWD"
+  -v /etc/passwd:/etc/passwd:ro
+  -v /:/host:ro
+  --rm ${TTY_OPTS}
+  ghcr.io/autonomodev/autonomo-file-copy:latest
+  "$@"
+)
+
+# --- Conditional Piping to Clipboard ---
+if [[ -n "$COPY_CMD" ]]; then
+  echo "INFO: Clipboard utility found ($COPY_CMD). Running in interactive copy mode." >&2
+
+  # Create a temporary file to capture the full session output
+  # Using mktemp is safer and more reliable than a fixed filename
+  TMP_OUTPUT_FILE=$(mktemp)
+
+  # Ensure the temporary file is cleaned up on exit (even on error or Ctrl+C)
+  trap 'rm -f "$TMP_OUTPUT_FILE"' EXIT
+
+  echo "--> Running Docker container interactively. Please follow the prompts..." >&2
+
+  # Use `tee` to both display output to the user in real-time AND save it to the temp file.
+  # The `pipefail` option (set at the top) ensures that if docker fails, the script exits.
+  "${DOCKER_CMD[@]}" | tee "$TMP_OUTPUT_FILE"
+
+  echo "--> Docker command finished. Extracting final output to copy." >&2
+
+  # Define the last line of the prompt to identify where the real output begins
+  PROMPT_TEXT="Enter file number(s) to select (space-separated):"
+
+  # Use awk to print everything AFTER the line containing the prompt.
+  # This isolates the actual file content that we want to copy.
+  awk -v prompt="$PROMPT_TEXT" '
+    # Find the line with the prompt, set a flag, and skip to the next line
+    index($0, prompt) { found = 1; next }
+    # If the flag is set, print the line
+    found { print }
+  ' "$TMP_OUTPUT_FILE" | $COPY_CMD
+else
+  # Fallback: No clipboard utility found, run normally
+  echo "WARNING: No clipboard utility found (xclip, wl-copy, pbcopy, clip.exe)." >&2
+  echo "Printing output directly to the console instead." >&2
+  "${DOCKER_CMD[@]}"
+fi
